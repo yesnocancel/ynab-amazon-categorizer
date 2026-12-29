@@ -49,6 +49,12 @@ def load_config() -> dict:
 YNAB_BASE = "https://api.ynab.com/v1"
 
 
+class YnabError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 class Ynab:
     def __init__(self, token: str, budget_id: str):
         self.token = token
@@ -71,7 +77,9 @@ class Ynab:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")
-            raise RuntimeError(f"YNAB API {e.code} on {method} {path}: {detail}")
+            raise YnabError(
+                e.code, f"YNAB API {e.code} on {method} {path}: {detail}"
+            )
 
     def categories(self) -> dict[str, str]:
         """Return {category_name: category_id} for assignable categories."""
@@ -114,8 +122,18 @@ class Ynab:
         }
         self._req("PUT", f"/transactions/{txn['id']}", body)
 
-    def create_split(self, txn: dict, subs: list[dict], memo: str):
-        """Create a user-entered split; YNAB will match it to the bank import."""
+    def transaction_exists(self, txn_id: str) -> bool:
+        try:
+            data = self._req("GET", f"/transactions/{txn_id}")
+        except YnabError as e:
+            if e.status == 404:
+                return False
+            raise
+        return not data["data"]["transaction"].get("deleted")
+
+    def create_split(self, txn: dict, subs: list[dict], memo: str) -> str:
+        """Create a user-entered split; YNAB will match it to the bank import.
+        Returns the ID of the new transaction."""
         body = {
             "transaction": {
                 "account_id": txn["account_id"],
@@ -129,7 +147,7 @@ class Ynab:
                 # eligible for auto-matching against the imported txn
             }
         }
-        self._req("POST", "/transactions", body)
+        return self._req("POST", "/transactions", body)["data"]["transaction"]["id"]
 
 
 # ------------------------------------------------------- Amazon orders -----
@@ -248,7 +266,10 @@ class Categorizer:
         row = self.db.execute(
             "SELECT category FROM cache WHERE item = ?", (item,)
         ).fetchone()
-        return row[0] if row else None
+        if not row or not row[0]:
+            return None
+        # None if the category was renamed or deleted in YNAB -> ask again
+        return self._canon.get(row[0].strip())
 
     def _store(self, item: str, category: str):
         self.db.execute(
@@ -396,6 +417,31 @@ def review(
 # ------------------------------------------------------------- splitting ---
 
 
+class SplitLog:
+    """Remembers which bank transactions already got a split. The original
+    stays uncategorized until YNAB matches the pair, so without this another
+    run would create the split again. Kept apart from cache.db so that
+    clearing the category cache can't cause duplicates."""
+
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS splits (txn_id TEXT PRIMARY KEY, split_id TEXT)"
+        )
+
+    def get(self, txn_id: str) -> str | None:
+        row = self.db.execute(
+            "SELECT split_id FROM splits WHERE txn_id = ?", (txn_id,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def add(self, txn_id: str, split_id: str):
+        self.db.execute(
+            "INSERT OR REPLACE INTO splits VALUES (?, ?)", (txn_id, split_id)
+        )
+        self.db.commit()
+
+
 def build_subtransactions(
     txn: dict, order: dict, item_cats: dict[str, str], cat_ids: dict[str, str]
 ) -> list[dict] | None:
@@ -424,7 +470,9 @@ def build_subtransactions(
         else:
             amt = total_mu - allocated  # last one absorbs rounding
         allocated += amt
-        names = [n for n, c in item_cats.items() if c == cat]
+        names = dict.fromkeys(
+            it["name"] for it in order["items"] if item_cats[it["name"]] == cat
+        )
         subs.append(
             {
                 "amount": amt,
@@ -474,6 +522,21 @@ def main():
     matched, unmatched = match(txns, orders, cfg.get("match", {}).get("day_window", 7))
     print(f"Matched {len(matched)}, unmatched {len(unmatched)}\n")
 
+    # skip transactions whose split is still waiting to be matched in YNAB;
+    # if the split was deleted there, process the transaction again
+    split_log = SplitLog(Path(__file__).parent / "splits.db")
+    todo = []
+    for txn, order in matched:
+        split_id = split_log.get(txn["id"])
+        if split_id and ynab.transaction_exists(split_id):
+            print(
+                f"  == ${-txn['amount']/1000:8.2f} {txn['date']}  "
+                "split already created - match the pair in YNAB"
+            )
+        else:
+            todo.append((txn, order))
+    matched = todo
+
     all_items = [it["name"] for _, o in matched for it in o["items"]]
     categorizer = Categorizer(cfg, list(cat_ids), Path(__file__).parent / "cache.db")
     item_cats = categorizer.categorize(all_items)
@@ -507,7 +570,7 @@ def main():
             )
             print(f"  =S ${amount:8.2f} {txn['date']}  SPLIT: {pretty}")
             if args.apply:
-                ynab.create_split(txn, subs, names)
+                split_log.add(txn["id"], ynab.create_split(txn, subs, names))
                 print("     NOTE: match the duplicate pair in YNAB if not auto-merged")
 
     if unmatched:

@@ -69,6 +69,7 @@ this only happens again once it expires.
 |---|---|---|
 | `->` | All items belong to one category | Category and memo are set |
 | `=S` | Items belong to several categories | A split transaction is created |
+| `==` | A split was already created and is waiting to be matched | Nothing; match the pair in YNAB |
 | `??` | An item has no valid category, or the split failed | Nothing; try `--review` |
 | `--` | No matching order found | Nothing; categorize it in YNAB |
 
@@ -100,7 +101,8 @@ already categorized directly in YNAB.
 
 LLM results and your overrides are saved in `cache.db`, by exact item title.
 The next time you buy the same item, its category is reused without asking
-the LLM. Overrides are saved immediately, even without `--apply` or if you
+the LLM. If you rename or delete a category in YNAB, affected items are
+categorized again. Overrides are saved immediately, even without `--apply` or if you
 abort.
 
 Deleting `cache.db` resets everything, including your overrides. It is not in
@@ -111,8 +113,11 @@ Git, so back it up if you want to keep them.
 For a split, the script creates a **new** transaction, which YNAB should match
 to the bank import. If it doesn't, match the two manually in YNAB.
 
-**Do this before running `--apply` again.** While the original is still
-uncategorized, another run would create the split a second time.
+Until they are matched, the original stays uncategorized. The script remembers
+the splits it created in `splits.db` and skips those transactions (`==`), so
+running `--apply` again doesn't duplicate them. If you delete a split in YNAB,
+the next run handles the transaction again. Don't delete `splits.db` while
+splits are still waiting to be matched.
 
 The charge, including tax and shipping, is divided in proportion to the item
 prices.
@@ -139,11 +144,3 @@ prices.
 The script contacts YNAB, Amazon (unless you use `--amazon-json`) and the LLM
 server from your config. Item titles and your category names go to the LLM, so
 they stay on your machine only if that server runs there.
-
-## Known issues
-
-- Split memos can include items from other orders in the same run. The
-  amounts are correct.
-- If you rename or delete a category in YNAB, `cache.db` may still contain the
-  old name, and `--apply` stops with a `KeyError`. Reassign the affected items
-  with `--review` first.
