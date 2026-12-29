@@ -1,71 +1,149 @@
 # amazon-ynab
 
-Pre-categorizes your uncategorized Amazon transactions in YNAB using a local
-LLM (Ollama). Transactions stay **unapproved** — your monthly review remains
-the final gate; the item names land in the memo so you can see what each
-charge actually was.
+In YNAB, every Amazon purchase looks the same: "Amazon, $23.49". This script
+finds out what you actually bought and assigns the matching YNAB category.
+
+1. It fetches your uncategorized Amazon transactions from YNAB.
+2. It loads your Amazon orders and matches them to the transactions by amount
+   and date.
+3. An LLM of your choice, typically running locally, picks one of your YNAB
+   categories for each item.
+4. You can check and override its choices (`--review`).
+5. With `--apply`, it writes the categories to YNAB, with the item names in
+   the memo.
+
+**Without `--apply`, nothing is written to YNAB.** Even with it, transactions
+stay unapproved, so you have the final say in YNAB.
 
 ## Setup
 
-```bash
-cp config.example.toml config.toml && chmod 600 config.toml
-# edit config.toml: YNAB token, budget id, Amazon creds, Ollama model
+You need Python 3.11 or newer and an LLM server: Ollama, or anything with an
+OpenAI-compatible API (llama.cpp, vLLM, LM Studio).
 
-pip install amazon-orders   # only needed for the scraper path
+```bash
+python -m venv .venv
+.venv/bin/pip install amazon-orders   # not needed if you only use --amazon-json
+cp config.example.toml config.toml
+chmod 600 config.toml
 ```
+
+Then fill in `config.toml`:
+
+| Setting | Value |
+|---|---|
+| `[ynab] token` | Personal Access Token from YNAB: Account Settings → Developer Settings |
+| `[ynab] budget_id` | `last-used`, or the ID of a specific budget |
+| `[ynab] payee_patterns` | Payee names that count as Amazon |
+| `[amazon] username`, `password` | Your Amazon login; not needed with `--amazon-json` |
+| `[llm] api` | `ollama` for Ollama's native API, `openai` for OpenAI-compatible servers |
+| `[llm] url`, `model` | Server address without `/v1` or `/api`, and the model name |
+| `[llm] api_key` | Only if your server requires one |
+| `[match] day_window` | Maximum days between order and transaction (default 7) |
+
+`config.toml` contains passwords and is excluded from Git.
 
 ## Usage
 
 ```bash
-python amazon_ynab.py                # dry run: shows what it WOULD do
-python amazon_ynab.py --apply        # write to YNAB
-python amazon_ynab.py --review       # check/override categories (still a dry run)
-python amazon_ynab.py --review --apply   # override, then write to YNAB
-python amazon_ynab.py --amazon-json orders.json --apply   # no scraper
-python amazon_ynab.py --days 90      # longer lookback
+.venv/bin/python amazon_ynab.py                   # 1. preview
+.venv/bin/python amazon_ynab.py --review          # 2. correct categories
+.venv/bin/python amazon_ynab.py --apply           # 3. write to YNAB
 ```
 
-Run it once before your monthly YNAB session. First scraper run prompts for
-an Amazon OTP; the session is persisted afterwards.
+Corrections are remembered, so step 3 uses what you chose in step 2. You can
+also do both at once with `--review --apply`.
+
+| Option | Effect |
+|---|---|
+| `--apply` | Write the changes to YNAB |
+| `--review` | Confirm or override the category of each item |
+| `--days 90` | Look back 90 days instead of 60 |
+| `--amazon-json orders.json` | Read orders from a file instead of logging in to Amazon |
+
+Amazon may ask for a one-time code when you log in. The session is saved, so
+this only happens again once it expires.
+
+## Reading the output
+
+| Marker | Meaning | With `--apply` |
+|---|---|---|
+| `->` | All items belong to one category | Category and memo are set |
+| `=S` | Items belong to several categories | A split transaction is created |
+| `??` | An item has no valid category, or the split failed | Nothing; try `--review` |
+| `--` | No matching order found | Nothing; categorize it in YNAB |
+
+Orders must match the charged amount exactly. Orders charged in several
+shipments are therefore usually listed as unmatched. Refunds are ignored.
 
 ## Overriding categories
 
-With `--review` the script asks about every matched item before anything is
-written to YNAB:
+`--review` shows each item with its suggested category in brackets:
+
+```text
+  2026-12-29  $10.00  Guitar strings
+    [Household] > guitar
+    => Guitar
+```
 
 | Input | Effect |
 |---|---|
-| Enter | Keep the suggested category |
-| Number or (part of) a name | Use that category instead |
+| Enter | Keep the suggestion |
+| Number or part of a name | Use that category instead |
 | `?` | List all categories |
 | `q` | Keep all remaining suggestions and continue |
-| Ctrl-C / Ctrl-D | Abort, nothing is written to YNAB |
+| Ctrl-C | Abort; nothing is written to YNAB |
 
-Overrides are stored in `cache.db`, even in a dry run, and apply to the same
-item title on all future runs. Only transactions that are still uncategorized
-in YNAB show up.
+Only transactions that are still uncategorized appear. Change anything
+already categorized directly in YNAB.
 
-## What it does per transaction
+### Where choices are stored
 
-| Case | Action |
-|---|---|
-| All items map to one category | Sets category + item names in memo, unapproved |
-| Items span multiple categories | Creates a split transaction (no import_id) that YNAB auto-matches to the bank import |
-| No matching order (multi-shipment, returns) | Listed for manual review |
-| LLM returns an invalid category | Left uncategorized, reported |
+LLM results and your overrides are saved in `cache.db`, by exact item title.
+The next time you buy the same item, its category is reused without asking
+the LLM. Overrides are saved immediately, even without `--apply` or if you
+abort.
 
-## Notes
+Deleting `cache.db` resets everything, including your overrides. It is not in
+Git, so back it up if you want to keep them.
 
-- Item→category results are cached in `cache.db` (SQLite), so repeat
-  purchases never hit the LLM again. Use `--review` to correct
-  one; deleting the file also discards your overrides.
-- Split amounts are distributed proportionally to item prices (tax/shipping
-  absorbed) and rounded so milliunits sum exactly to the charge.
-- If a split doesn't auto-merge with the bank import, match the pair
-  manually in YNAB once — the script warns when it creates one.
-- The `orders.json` fallback format:
+## Split transactions
+
+For a split, the script creates a **new** transaction, which YNAB should match
+to the bank import. If it doesn't, match the two manually in YNAB.
+
+**Do this before running `--apply` again.** While the original is still
+uncategorized, another run would create the split a second time.
+
+The charge, including tax and shipping, is divided in proportion to the item
+prices.
+
+## Orders from a file
+
+`--amazon-json` expects this format:
 
 ```json
-[{"order_id": "111-222", "date": "2026-07-01", "total": 23.49,
-  "items": [{"name": "Paradise Lost Vinyl", "price": 21.99}]}]
+[
+  {
+    "order_id": "111-222",
+    "date": "2026-07-01",
+    "total": 23.49,
+    "items": [{"name": "Paradise Lost Vinyl", "price": 21.99}]
+  }
+]
 ```
+
+`total` is the amount charged, including tax and shipping.
+
+## Privacy
+
+The script contacts YNAB, Amazon (unless you use `--amazon-json`) and the LLM
+server from your config. Item titles and your category names go to the LLM, so
+they stay on your machine only if that server runs there.
+
+## Known issues
+
+- Split memos can include items from other orders in the same run. The
+  amounts are correct.
+- If you rename or delete a category in YNAB, `cache.db` may still contain the
+  old name, and `--apply` stops with a `KeyError`. Reassign the affected items
+  with `--review` first.
