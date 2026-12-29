@@ -1,0 +1,15 @@
+# Secrets
+config.toml
+ynab-api-token.txt
+.env
+
+# Local data (item cache, overrides, order exports)
+*.db
+*.db-*
+orders*.json
+output/
+
+# Python
+__pycache__/
+*.pyc
+.venv/

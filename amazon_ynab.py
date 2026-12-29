@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""
+amazon-ynab: Categorize Amazon transactions in YNAB using a local LLM.
+
+Flow:
+  1. Fetch uncategorized Amazon transactions from YNAB
+  2. Load recent Amazon orders (via amazon-orders library or a JSON file)
+  3. Match transactions to orders by amount (+/- date window)
+  4. Ask a local Ollama model to map items to YOUR YNAB categories
+  5. Single-category order -> update the transaction (stays unapproved)
+     Multi-category order  -> create a split transaction (no import_id,
+     so YNAB auto-matches it to the bank import within +/-10 days)
+  6. Unmatched transactions are listed for manual review
+
+Everything runs locally. Only YNAB API calls leave your machine.
+
+Usage:
+  python amazon_ynab.py                 # dry run (default, writes nothing)
+  python amazon_ynab.py --apply        # actually update YNAB
+  python amazon_ynab.py --review       # check/override categories per item
+  python amazon_ynab.py --amazon-json orders.json   # skip scraper, use file
+"""
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+import tomllib
+import urllib.request
+import urllib.error
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+# ---------------------------------------------------------------- config ---
+
+CONFIG_PATH = Path(__file__).parent / "config.toml"
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        sys.exit(f"Missing {CONFIG_PATH} - copy config.example.toml and edit it.")
+    with open(CONFIG_PATH, "rb") as f:
+        return tomllib.load(f)
+
+
+# ------------------------------------------------------------- YNAB API ----
+
+YNAB_BASE = "https://api.ynab.com/v1"
+
+
+class Ynab:
+    def __init__(self, token: str, budget_id: str):
+        self.token = token
+        self.budget_id = budget_id
+
+    def _req(self, method: str, path: str, body: dict | None = None) -> dict:
+        url = f"{YNAB_BASE}/budgets/{self.budget_id}{path}"
+        data = json.dumps(body).encode() if body else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")
+            raise RuntimeError(f"YNAB API {e.code} on {method} {path}: {detail}")
+
+    def categories(self) -> dict[str, str]:
+        """Return {category_name: category_id} for assignable categories."""
+        out = {}
+        data = self._req("GET", "/categories")
+        for group in data["data"]["category_groups"]:
+            gname = group["name"]
+            if group.get("deleted") or gname in (
+                "Internal Master Category",
+                "Credit Card Payments",
+                "Hidden Categories",
+            ):
+                continue
+            for cat in group["categories"]:
+                if not cat.get("deleted") and not cat.get("hidden"):
+                    out[cat["name"]] = cat["id"]
+        return out
+
+    def uncategorized_amazon(self, since: date, payee_patterns: list[str]) -> list[dict]:
+        data = self._req(
+            "GET", f"/transactions?type=uncategorized&since_date={since.isoformat()}"
+        )
+        rx = re.compile("|".join(payee_patterns), re.IGNORECASE)
+        txns = []
+        for t in data["data"]["transactions"]:
+            if t.get("deleted") or t["amount"] >= 0:
+                continue
+            payee = t.get("payee_name") or ""
+            if rx.search(payee):
+                txns.append(t)
+        return txns
+
+    def set_category(self, txn: dict, category_id: str, memo: str):
+        body = {
+            "transaction": {
+                "category_id": category_id,
+                "memo": memo[:200],
+                "approved": False,  # you stay the final gate
+            }
+        }
+        self._req("PUT", f"/transactions/{txn['id']}", body)
+
+    def create_split(self, txn: dict, subs: list[dict], memo: str):
+        """Create a user-entered split; YNAB will match it to the bank import."""
+        body = {
+            "transaction": {
+                "account_id": txn["account_id"],
+                "date": txn["date"],
+                "amount": txn["amount"],
+                "payee_name": txn.get("payee_name"),
+                "memo": memo[:200],
+                "approved": False,
+                "subtransactions": subs,
+                # deliberately NO import_id -> counts as user-entered,
+                # eligible for auto-matching against the imported txn
+            }
+        }
+        self._req("POST", "/transactions", body)
+
+
+# ------------------------------------------------------- Amazon orders -----
+
+
+def orders_from_json(path: Path) -> list[dict]:
+    """
+    Expected format:
+    [{"order_id": "...", "date": "2026-07-01", "total": 23.49,
+      "items": [{"name": "Paradise Lost - Draconian Times Vinyl", "price": 23.49}]}]
+    """
+    return json.loads(path.read_text())
+
+
+def orders_from_scraper(cfg: dict, since: date) -> list[dict]:
+    """Pull orders via the amazon-orders library. Session cookies are
+    persisted by the library, so the OTP prompt only appears when the
+    session has expired."""
+    try:
+        from amazonorders.session import AmazonSession
+        from amazonorders.orders import AmazonOrders
+    except ImportError:
+        sys.exit(
+            "amazon-orders not installed. Either:\n"
+            "  pip install amazon-orders\n"
+            "or run with --amazon-json <file> to use exported data."
+        )
+
+    session = AmazonSession(cfg["amazon"]["username"], cfg["amazon"]["password"])
+    session.login()  # prompts for OTP interactively if needed
+    ao = AmazonOrders(session)
+
+    orders = []
+    for year in {since.year, date.today().year}:
+        for o in ao.get_order_history(year=year, full_details=True):
+            o_date = o.order_placed_date
+            if isinstance(o_date, datetime):
+                o_date = o_date.date()
+            if o_date < since:
+                continue
+            items = [
+                {"name": it.title, "price": float(it.price or 0)}
+                for it in (o.items or [])
+            ]
+            # grand_total is None for some orders (pending, digital, gift
+            # card); fall back to the sum of item prices so matching still works.
+            total = o.grand_total
+            total = float(total) if total is not None else sum(i["price"] for i in items)
+            orders.append(
+                {
+                    "order_id": o.order_number,
+                    "date": o_date.isoformat(),
+                    "total": total,
+                    "items": items,
+                }
+            )
+    return orders
+
+
+# ------------------------------------------------------------ matching -----
+
+
+def match(txns: list[dict], orders: list[dict], day_window: int = 7):
+    """Match YNAB transactions to Amazon orders by exact amount within a
+    date window. Amounts: YNAB milliunits (negative) vs order total (USD)."""
+    matched, unmatched = [], []
+    used_orders = set()
+
+    for t in txns:
+        t_amount = -t["amount"] / 1000.0  # positive USD
+        t_date = date.fromisoformat(t["date"])
+        best = None
+        for o in orders:
+            if o["order_id"] in used_orders:
+                continue
+            if abs(o["total"] - t_amount) > 0.005:
+                continue
+            delta = abs((date.fromisoformat(o["date"]) - t_date).days)
+            if delta > day_window:
+                continue
+            if best is None or delta < best[0]:
+                best = (delta, o)
+        if best:
+            used_orders.add(best[1]["order_id"])
+            matched.append((t, best[1]))
+        else:
+            unmatched.append(t)
+    return matched, unmatched
+
+
+# ----------------------------------------------------------- LLM (Ollama) --
+
+
+class Categorizer:
+    def __init__(self, cfg: dict, category_names: list[str], cache_db: Path):
+        llm = cfg.get("llm") or cfg.get("ollama")  # backward compatible
+        self.api = llm.get("api", "openai")  # "openai" or "ollama"
+        base = llm["url"].rstrip("/")
+        if self.api == "openai":
+            self.url = base + "/v1/chat/completions"
+        else:
+            self.url = base + "/api/chat"
+        self.api_key = llm.get("api_key", "")
+        self.model = llm["model"]
+        self.categories = category_names
+        # Some YNAB category names carry stray leading/trailing whitespace
+        # (e.g. "Gitarre 🎸 "). Models return the visible name without it, so
+        # match tolerantly and resolve back to the canonical name.
+        self._canon = {c.strip(): c for c in category_names}
+        self.db = sqlite3.connect(cache_db)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS cache (item TEXT PRIMARY KEY, category TEXT)"
+        )
+
+    def _cached(self, item: str) -> str | None:
+        row = self.db.execute(
+            "SELECT category FROM cache WHERE item = ?", (item,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def _store(self, item: str, category: str):
+        self.db.execute(
+            "INSERT OR REPLACE INTO cache VALUES (?, ?)", (item, category)
+        )
+        self.db.commit()
+
+    def override(self, item: str, category: str):
+        """Persist a manual choice; it wins over the LLM on all future runs."""
+        self._store(item, category)
+
+    def categorize(self, item_names: list[str]) -> dict[str, str]:
+        result = {}
+        todo = []
+        for name in item_names:
+            hit = self._cached(name)
+            if hit:
+                result[name] = hit
+            else:
+                todo.append(name)
+
+        # batch uncached items through the LLM, 25 at a time
+        for i in range(0, len(todo), 25):
+            batch = todo[i : i + 25]
+            for name, cat in self._llm_batch(batch).items():
+                result[name] = cat
+                self._store(name, cat)
+        return result
+
+    def _llm_batch(self, items: list[str]) -> dict[str, str]:
+        prompt = (
+            "You categorize purchases for a personal budget. "
+            "Assign each product to EXACTLY one category from this list:\n"
+            + "\n".join(f"- {c}" for c in self.categories)
+            + "\n\nIgnore marketing fluff in product titles (pack counts, "
+            "'premium', dimensions); categorize by what the product IS.\n"
+            "Respond ONLY with a JSON object mapping each product title "
+            "verbatim to a category name from the list. No other text.\n\n"
+            "Products:\n"
+            + "\n".join(f"{i+1}. {n}" for i, n in enumerate(items))
+        )
+        if self.api == "openai":
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0,
+            }
+        else:  # native ollama
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "format": "json",
+                "stream": False,
+                "options": {"temperature": 0},
+            }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            self.url, data=json.dumps(payload).encode(), headers=headers
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read())
+        if self.api == "openai":
+            content = data["choices"][0]["message"]["content"]
+        else:
+            content = data["message"]["content"]
+        # strip <think> blocks and code fences some models emit despite json mode
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+        content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.MULTILINE)
+        mapping = json.loads(content)
+
+        # validate: every item present, every category legal
+        out = {}
+        for name in items:
+            cat = mapping.get(name)
+            if cat is not None:
+                cat = self._canon.get(cat.strip())  # canonicalize / validate
+            out[name] = cat  # None -> reported, left uncategorized
+        return out
+
+
+# ---------------------------------------------------------------- review ---
+
+
+def find_categories(text: str, categories: list[str]) -> list[str]:
+    """Resolve user input (list number, name or part of a name)."""
+    if text.isdecimal():
+        n = int(text)
+        return [categories[n - 1]] if 1 <= n <= len(categories) else []
+    needle = text.casefold()
+    exact = [c for c in categories if c.strip().casefold() == needle]
+    return exact or [c for c in categories if needle in c.casefold()]
+
+
+def review(
+    matched: list[tuple[dict, dict]],
+    item_cats: dict[str, str],
+    categorizer: Categorizer,
+) -> None:
+    """Let the user confirm or override each item's category, in place."""
+    categories = categorizer.categories
+
+    def show(cats: list[str]):
+        for c in cats:
+            print(f"      {categories.index(c) + 1:3}. {c}")
+
+    print("Review: Enter = keep, number or (part of) name = override,")
+    print("        ? = list categories, q = keep all remaining, Ctrl-C = abort\n")
+    show(categories)
+
+    seen = set()
+    for txn, order in matched:
+        for it in order["items"]:
+            name = it["name"]
+            if name in seen:
+                continue
+            seen.add(name)
+            print(f"\n  {txn['date']}  ${it['price']:.2f}  {name[:100]}")
+            while True:
+                answer = input(f"    [{item_cats.get(name) or '??'}] > ").strip()
+                if not answer:
+                    break
+                if answer.lower() == "q":
+                    print()
+                    return
+                if answer == "?":
+                    show(categories)
+                    continue
+                hits = find_categories(answer, categories)
+                if len(hits) == 1:
+                    item_cats[name] = hits[0]
+                    categorizer.override(name, hits[0])
+                    print(f"    => {hits[0]}")
+                    break
+                if hits:
+                    print("    Ambiguous, pick a number:")
+                    show(hits)
+                else:
+                    print("    No such category (? = list)")
+    print()
+
+
+# ------------------------------------------------------------- splitting ---
+
+
+def build_subtransactions(
+    txn: dict, order: dict, item_cats: dict[str, str], cat_ids: dict[str, str]
+) -> list[dict] | None:
+    """Distribute the charged amount across categories, proportional to item
+    prices (absorbs tax/shipping), rounded so milliunits sum exactly."""
+    by_cat: dict[str, float] = {}
+    for it in order["items"]:
+        cat = item_cats.get(it["name"])
+        if cat is None:
+            return None  # an item failed categorization -> skip split
+        by_cat[cat] = by_cat.get(cat, 0.0) + it["price"]
+
+    if len(by_cat) < 2:
+        return None  # not actually a split
+
+    item_sum = sum(by_cat.values())
+    if item_sum <= 0:
+        return None
+
+    total_mu = txn["amount"]  # negative milliunits
+    subs, allocated = [], 0
+    cats = list(by_cat.items())
+    for i, (cat, price) in enumerate(cats):
+        if i < len(cats) - 1:
+            amt = round(total_mu * (price / item_sum) / 10) * 10
+        else:
+            amt = total_mu - allocated  # last one absorbs rounding
+        allocated += amt
+        names = [n for n, c in item_cats.items() if c == cat]
+        subs.append(
+            {
+                "amount": amt,
+                "category_id": cat_ids[cat],
+                "memo": "; ".join(names)[:200],
+            }
+        )
+    return subs
+
+
+# ------------------------------------------------------------------ main ---
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apply", action="store_true", help="write changes to YNAB")
+    ap.add_argument(
+        "--review",
+        action="store_true",
+        help="interactively confirm/override the category of each item",
+    )
+    ap.add_argument("--amazon-json", type=Path, help="load orders from JSON file")
+    ap.add_argument("--days", type=int, default=60, help="lookback window (default 60)")
+    args = ap.parse_args()
+    if args.review and not sys.stdin.isatty():
+        ap.error("--review needs an interactive terminal")
+
+    cfg = load_config()
+    since = date.today() - timedelta(days=args.days)
+
+    ynab = Ynab(cfg["ynab"]["token"], cfg["ynab"]["budget_id"])
+    cat_ids = ynab.categories()
+    print(f"YNAB: {len(cat_ids)} assignable categories")
+
+    payee_patterns = cfg["ynab"].get("payee_patterns", ["amazon", "amzn"])
+    txns = ynab.uncategorized_amazon(since, payee_patterns)
+    print(f"YNAB: {len(txns)} uncategorized Amazon transactions since {since}")
+    if not txns:
+        return
+
+    if args.amazon_json:
+        orders = orders_from_json(args.amazon_json)
+    else:
+        orders = orders_from_scraper(cfg, since)
+    print(f"Amazon: {len(orders)} orders loaded")
+
+    matched, unmatched = match(txns, orders, cfg.get("match", {}).get("day_window", 7))
+    print(f"Matched {len(matched)}, unmatched {len(unmatched)}\n")
+
+    all_items = [it["name"] for _, o in matched for it in o["items"]]
+    categorizer = Categorizer(cfg, list(cat_ids), Path(__file__).parent / "cache.db")
+    item_cats = categorizer.categorize(all_items)
+    if args.review:
+        try:
+            review(matched, item_cats, categorizer)
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nAborted - nothing written to YNAB (overrides so far are kept).")
+
+    for txn, order in matched:
+        amount = -txn["amount"] / 1000
+        cats_here = {item_cats.get(it["name"]) for it in order["items"]}
+        names = "; ".join(it["name"] for it in order["items"])
+
+        if None in cats_here:
+            print(f"  ?? ${amount:8.2f} {txn['date']}  LLM failed on: {names[:80]}")
+            continue
+
+        if len(cats_here) == 1:
+            cat = cats_here.pop()
+            print(f"  -> ${amount:8.2f} {txn['date']}  [{cat}]  {names[:70]}")
+            if args.apply:
+                ynab.set_category(txn, cat_ids[cat], names)
+        else:
+            subs = build_subtransactions(txn, order, item_cats, cat_ids)
+            if subs is None:
+                print(f"  ?? ${amount:8.2f} {txn['date']}  split failed: {names[:70]}")
+                continue
+            pretty = ", ".join(
+                f"{s['memo'][:25]}=${-s['amount']/1000:.2f}" for s in subs
+            )
+            print(f"  =S ${amount:8.2f} {txn['date']}  SPLIT: {pretty}")
+            if args.apply:
+                ynab.create_split(txn, subs, names)
+                print("     NOTE: match the duplicate pair in YNAB if not auto-merged")
+
+    if unmatched:
+        print("\nUnmatched (manual review, likely multi-shipment or returns):")
+        for t in unmatched:
+            print(f"  -- ${-t['amount']/1000:8.2f} {t['date']}  {t.get('payee_name','')}")
+
+    if not args.apply:
+        print("\nDry run - nothing written. Re-run with --apply to update YNAB.")
+
+
+if __name__ == "__main__":
+    main()

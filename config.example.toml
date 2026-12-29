@@ -1,0 +1,24 @@
+# Copy to config.toml and fill in. Keep it chmod 600.
+
+[ynab]
+# Personal Access Token: YNAB web app -> Account Settings -> Developer Settings
+token = "YOUR_YNAB_TOKEN"
+budget_id = "last-used"
+payee_patterns = ["amazon", "amzn"]
+
+[amazon]
+# Only needed for the scraper path (not for --amazon-json)
+username = "you@example.com"
+password = "YOUR_AMAZON_PASSWORD"
+
+[llm]
+# Point this at the SAME endpoint Hermes uses (llama.cpp/vLLM/Ollama).
+# api = "openai" -> {url}/v1/chat/completions (llama-server, vLLM, LM Studio)
+# api = "ollama" -> {url}/api/chat            (native Ollama API)
+api = "openai"
+url = "http://localhost:8080"
+model = "your-model-name"   # check: curl {url}/v1/models
+api_key = ""                # only if your server requires one
+
+[match]
+day_window = 7
