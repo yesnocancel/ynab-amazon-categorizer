@@ -5,7 +5,8 @@ amazon-ynab: Categorize Amazon transactions in YNAB using a local LLM.
 Flow:
   1. Fetch uncategorized Amazon transactions from YNAB
   2. Load recent Amazon orders (via amazon-orders library or a JSON file)
-  3. Match transactions to orders by amount (+/- date window)
+  3. Match transactions to orders by amount and date (much older orders
+     only after confirmation in --review)
   4. Ask a local Ollama model to map items to YOUR YNAB categories
   5. Single-category order -> update the transaction (stays unapproved)
      Multi-category order  -> create a split transaction (no import_id,
@@ -181,7 +182,7 @@ def orders_from_scraper(cfg: dict, since: date) -> list[dict]:
     ao = AmazonOrders(session)
 
     orders = []
-    for year in {since.year, date.today().year}:
+    for year in range(since.year, date.today().year + 1):
         for o in ao.get_order_history(year=year, full_details=True):
             o_date = o.order_placed_date
             if isinstance(o_date, datetime):
@@ -210,32 +211,112 @@ def orders_from_scraper(cfg: dict, since: date) -> list[dict]:
 # ------------------------------------------------------------ matching -----
 
 
-def match(txns: list[dict], orders: list[dict], day_window: int = 7):
-    """Match YNAB transactions to Amazon orders by exact amount within a
-    date window. Amounts: YNAB milliunits (negative) vs order total (USD)."""
-    matched, unmatched = [], []
-    used_orders = set()
+DAY_WINDOW = 30  # default for automatic matches
+MAX_ORDER_AGE = 365  # older orders are never considered
 
+
+def order_age(txn: dict, order: dict) -> int | None:
+    """Days from order to charge, or None if the amounts differ.
+    Amounts: YNAB milliunits (negative) vs order total (USD)."""
+    if abs(order["total"] + txn["amount"] / 1000.0) > 0.005:
+        return None
+    return (date.fromisoformat(txn["date"]) - date.fromisoformat(order["date"])).days
+
+
+def match(
+    txns: list[dict],
+    orders: list[dict],
+    day_window: int = DAY_WINDOW,
+    confirmed: dict[str, str] | None = None,
+):
+    """Match transactions to orders by exact amount. The order must be placed
+    at most day_window days before the charge (1 day after is tolerated).
+    Closest pairs win. confirmed: {txn_id: order_id} chosen by the user."""
+    by_id = {o["order_id"]: o for o in orders}
+    found = {}
     for t in txns:
-        t_amount = -t["amount"] / 1000.0  # positive USD
-        t_date = date.fromisoformat(t["date"])
-        best = None
+        order = by_id.get((confirmed or {}).get(t["id"]))
+        if order:
+            found[t["id"]] = order
+    used_orders = {o["order_id"] for o in found.values()}
+
+    pairs = []
+    for t in txns:
         for o in orders:
-            if o["order_id"] in used_orders:
-                continue
-            if abs(o["total"] - t_amount) > 0.005:
-                continue
-            delta = abs((date.fromisoformat(o["date"]) - t_date).days)
-            if delta > day_window:
-                continue
-            if best is None or delta < best[0]:
-                best = (delta, o)
-        if best:
-            used_orders.add(best[1]["order_id"])
-            matched.append((t, best[1]))
-        else:
-            unmatched.append(t)
+            age = order_age(t, o)
+            if age is not None and -1 <= age <= day_window:
+                pairs.append((abs(age), age < 0, t["id"], o))
+    pairs.sort(key=lambda p: p[:2])
+    for _, _, txn_id, o in pairs:
+        if txn_id not in found and o["order_id"] not in used_orders:
+            found[txn_id] = o
+            used_orders.add(o["order_id"])
+
+    matched = [(t, found[t["id"]]) for t in txns if t["id"] in found]
+    unmatched = [t for t in txns if t["id"] not in found]
     return matched, unmatched
+
+
+def late_candidates(
+    txn: dict, orders: list[dict], used_orders: set[str], day_window: int
+) -> list[tuple[int, dict]]:
+    """Unused orders with the same amount that are too old to match
+    automatically, as (age in days, order), newest first."""
+    out = []
+    for o in orders:
+        age = order_age(txn, o)
+        if (
+            age is not None
+            and day_window < age <= MAX_ORDER_AGE
+            and o["order_id"] not in used_orders
+        ):
+            out.append((age, o))
+    return sorted(out, key=lambda c: c[0])
+
+
+class MatchLog:
+    """Remembers late orders the user confirmed, so --apply can use them."""
+
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS matches (txn_id TEXT PRIMARY KEY, order_id TEXT)"
+        )
+
+    def all(self) -> dict[str, str]:
+        return dict(self.db.execute("SELECT txn_id, order_id FROM matches"))
+
+    def add(self, txn_id: str, order_id: str):
+        self.db.execute(
+            "INSERT OR REPLACE INTO matches VALUES (?, ?)", (txn_id, order_id)
+        )
+        self.db.commit()
+
+
+def confirm_late(
+    matched: list[tuple[dict, dict]],
+    unmatched: list[dict],
+    orders: list[dict],
+    day_window: int,
+    match_log: MatchLog,
+) -> list[dict]:
+    """Ask about late orders. Confirmed ones move to matched (in place);
+    returns the transactions that are still unmatched."""
+    used = {o["order_id"] for _, o in matched}
+    rest = []
+    for t in unmatched:
+        for age, o in late_candidates(t, orders, used, day_window):
+            names = "; ".join(it["name"] for it in o["items"])
+            print(f"  {t['date']}  ${-t['amount']/1000:.2f}  {t.get('payee_name','')}")
+            print(f"    Possible order from {o['date']} ({age} days earlier): {names[:100]}")
+            if input("    Use this order? [y/N] > ").strip().lower() in ("y", "yes", "j", "ja"):
+                match_log.add(t["id"], o["order_id"])
+                matched.append((t, o))
+                used.add(o["order_id"])
+                break
+        else:
+            rest.append(t)
+    return rest
 
 
 # ----------------------------------------------------------- LLM (Ollama) --
@@ -495,7 +576,7 @@ def main():
         help="interactively confirm/override the category of each item",
     )
     ap.add_argument("--amazon-json", type=Path, help="load orders from JSON file")
-    ap.add_argument("--days", type=int, default=60, help="lookback window (default 60)")
+    ap.add_argument("--days", type=int, default=60, help="lookback window for transactions (default 60)")
     args = ap.parse_args()
     if args.review and not sys.stdin.isatty():
         ap.error("--review needs an interactive terminal")
@@ -516,11 +597,24 @@ def main():
     if args.amazon_json:
         orders = orders_from_json(args.amazon_json)
     else:
-        orders = orders_from_scraper(cfg, since)
+        # delayed shipments are charged long after the order was placed
+        oldest = min(date.fromisoformat(t["date"]) for t in txns)
+        orders = orders_from_scraper(cfg, oldest - timedelta(days=MAX_ORDER_AGE))
     print(f"Amazon: {len(orders)} orders loaded")
 
-    matched, unmatched = match(txns, orders, cfg.get("match", {}).get("day_window", 7))
+    day_window = cfg.get("match", {}).get("day_window", DAY_WINDOW)
+    match_log = MatchLog(Path(__file__).parent / "cache.db")
+    matched, unmatched = match(txns, orders, day_window, match_log.all())
     print(f"Matched {len(matched)}, unmatched {len(unmatched)}\n")
+
+    aborted = "\nAborted - nothing written to YNAB (choices so far are kept)."
+    if args.review:
+        try:
+            unmatched = confirm_late(matched, unmatched, orders, day_window, match_log)
+        except (KeyboardInterrupt, EOFError):
+            sys.exit(aborted)
+
+    used = {o["order_id"] for _, o in matched}
 
     # skip transactions whose split is still waiting to be matched in YNAB;
     # if the split was deleted there, process the transaction again
@@ -544,7 +638,7 @@ def main():
         try:
             review(matched, item_cats, categorizer)
         except (KeyboardInterrupt, EOFError):
-            sys.exit("\nAborted - nothing written to YNAB (overrides so far are kept).")
+            sys.exit(aborted)
 
     for txn, order in matched:
         amount = -txn["amount"] / 1000
@@ -574,9 +668,14 @@ def main():
                 print("     NOTE: match the duplicate pair in YNAB if not auto-merged")
 
     if unmatched:
-        print("\nUnmatched (manual review, likely multi-shipment or returns):")
+        print("\nUnmatched (manual review, e.g. partial shipments):")
         for t in unmatched:
             print(f"  -- ${-t['amount']/1000:8.2f} {t['date']}  {t.get('payee_name','')}")
+            for age, o in late_candidates(t, orders, used, day_window):
+                print(
+                    f"     possible order from {o['date']} ({age} days earlier)"
+                    " - confirm with --review"
+                )
 
     if not args.apply:
         print("\nDry run - nothing written. Re-run with --apply to update YNAB.")

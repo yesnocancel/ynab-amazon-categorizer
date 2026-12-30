@@ -21,4 +21,6 @@ model = "your-model-name"   # check: curl {url}/v1/models
 api_key = ""                # only if your server requires one
 
 [match]
-day_window = 7
+# Max. days from order to charge for automatic matches. Older orders (up to a
+# year) are only suggested in --review.
+day_window = 30
