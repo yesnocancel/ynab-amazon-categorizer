@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """
-amazon-ynab: Categorize Amazon transactions in YNAB using a local LLM.
+amazon-ynab: Categorize Amazon transactions in YNAB using an LLM of your choice.
 
 Flow:
   1. Fetch uncategorized Amazon transactions from YNAB
   2. Load recent Amazon orders (via amazon-orders library or a JSON file)
   3. Match transactions to orders by amount and date (much older orders
      only after confirmation in --review)
-  4. Ask a local Ollama model to map items to YOUR YNAB categories
+  4. Ask your LLM (Ollama or OpenAI-compatible API) to map items to YOUR YNAB categories
   5. Single-category order -> update the transaction (stays unapproved)
      Multi-category order  -> create a split transaction (no import_id,
      so YNAB auto-matches it to the bank import within +/-10 days)
   6. Unmatched transactions are listed for manual review
 
-Everything runs locally. Only YNAB API calls leave your machine.
+Privacy: the script contacts YNAB, Amazon (unless you use --amazon-json) and
+the LLM server from config.toml. Item titles and your category names go to
+the LLM, so they stay on your machine only if that server runs there.
 
 Usage:
   python amazon_ynab.py                 # dry run (default, writes nothing)
-  python amazon_ynab.py --apply        # actually update YNAB
-  python amazon_ynab.py --review       # check/override categories per item
+  python amazon_ynab.py --apply         # actually update YNAB
+  python amazon_ynab.py --review        # check/override categories per item
   python amazon_ynab.py --amazon-json orders.json   # skip scraper, use file
 """
 
@@ -568,7 +570,9 @@ def build_subtransactions(
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--apply", action="store_true", help="write changes to YNAB")
     ap.add_argument(
         "--review",

@@ -165,6 +165,14 @@ The script contacts YNAB, Amazon (unless you use `--amazon-json`) and the LLM
 server from your config. Item titles and your category names go to the LLM, so
 they stay on your machine only if that server runs there.
 
+## Tests
+
+```bash
+python -m unittest
+```
+
+The tests need no extra packages and never contact YNAB, Amazon or an LLM.
+
 ## Disclaimer
 
 This is an unofficial project, not affiliated with YNAB or Amazon. Loading
