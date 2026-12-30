@@ -335,7 +335,7 @@ class Categorizer:
         self.model = llm["model"]
         self.categories = category_names
         # Some YNAB category names carry stray leading/trailing whitespace
-        # (e.g. "Gitarre 🎸 "). Models return the visible name without it, so
+        # (e.g. "Hobbies 🎨 "). Models return the visible name without it, so
         # match tolerantly and resolve back to the canonical name.
         self._canon = {c.strip(): c for c in category_names}
         self.db = sqlite3.connect(cache_db)

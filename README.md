@@ -164,3 +164,14 @@ prices.
 The script contacts YNAB, Amazon (unless you use `--amazon-json`) and the LLM
 server from your config. Item titles and your category names go to the LLM, so
 they stay on your machine only if that server runs there.
+
+## Disclaimer
+
+This is an unofficial project, not affiliated with YNAB or Amazon. Loading
+orders logs in to Amazon with your account and reads your order history
+automatically, which may violate Amazon's terms of use. Use it at your own
+risk, or use `--amazon-json` instead.
+
+## License
+
+[MIT](LICENSE)
