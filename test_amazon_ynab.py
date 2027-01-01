@@ -1,6 +1,6 @@
 """Tests for matching, splitting and what gets written to YNAB.
 
-Run with: python -m unittest
+Run with: uv run python -m unittest
 No network access; databases live in a temporary directory.
 """
 
@@ -10,7 +10,9 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import amazon_ynab as ay
@@ -155,6 +157,50 @@ class LateOrderTest(unittest.TestCase):
     def test_default_answer_is_no(self):
         result = self.confirm([txn()], [order("old", date="2026-05-01")], [""])
         self.assertEqual(result, ({}, ["t1"], {}))
+
+
+class ScraperTest(unittest.TestCase):
+    """Checks our use of the installed amazon-orders version, without a login."""
+
+    def test_orders_are_converted(self):
+        from amazonorders.orders import AmazonOrders
+
+        def amazon_order(number, day, total):
+            return SimpleNamespace(
+                order_number=number,
+                order_placed_date=day,
+                grand_total=total,
+                items=[
+                    SimpleNamespace(title="LP", price=15.0),
+                    SimpleNamespace(title="Gift", price=None),
+                ],
+            )
+
+        year = date.today().year
+        found = [
+            amazon_order("o1", date(year, 1, 2), 16.5),
+            amazon_order("no-total", date(year, 1, 1), None),
+            amazon_order("too-old", date(year - 1, 12, 31), 16.5),
+        ]
+        cfg = {"amazon": {"username": "u", "password": "p"}}
+        with (
+            mock.patch("amazonorders.session.AmazonSession", autospec=True),
+            mock.patch.object(AmazonOrders, "__init__", return_value=None),
+            # autospec fails if the method or its parameters no longer exist
+            mock.patch.object(
+                AmazonOrders, "get_orders", autospec=True, return_value=found
+            ),
+        ):
+            orders = ay.orders_from_scraper(cfg, date(year, 1, 1))
+
+        items = [{"name": "LP", "price": 15.0}, {"name": "Gift", "price": 0.0}]
+        self.assertEqual(
+            orders,
+            [
+                {"order_id": "o1", "date": f"{year}-01-02", "total": 16.5, "items": items},
+                {"order_id": "no-total", "date": f"{year}-01-01", "total": 15.0, "items": items},
+            ],
+        )
 
 
 CAT_IDS = {"Music": "c-music", "Home": "c-home", "Books": "c-books"}

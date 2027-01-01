@@ -18,10 +18,10 @@ the LLM server from config.toml. Item titles and your category names go to
 the LLM, so they stay on your machine only if that server runs there.
 
 Usage:
-  python amazon_ynab.py                 # dry run (default, writes nothing)
-  python amazon_ynab.py --apply         # actually update YNAB
-  python amazon_ynab.py --review        # check/override categories per item
-  python amazon_ynab.py --amazon-json orders.json   # skip scraper, use file
+  uv run amazon_ynab.py                 # dry run (default, writes nothing)
+  uv run amazon_ynab.py --apply         # actually update YNAB
+  uv run amazon_ynab.py --review        # check/override categories per item
+  uv run amazon_ynab.py --amazon-json orders.json   # skip scraper, use file
 """
 
 import argparse
@@ -175,7 +175,7 @@ def orders_from_scraper(cfg: dict, since: date) -> list[dict]:
     except ImportError:
         sys.exit(
             "amazon-orders not installed. Either:\n"
-            "  pip install amazon-orders\n"
+            "  uv sync\n"
             "or run with --amazon-json <file> to use exported data."
         )
 
@@ -185,7 +185,7 @@ def orders_from_scraper(cfg: dict, since: date) -> list[dict]:
 
     orders = []
     for year in range(since.year, date.today().year + 1):
-        for o in ao.get_order_history(year=year, full_details=True):
+        for o in ao.get_orders(year=year, full_details=True):
             o_date = o.order_placed_date
             if isinstance(o_date, datetime):
                 o_date = o_date.date()

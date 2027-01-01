@@ -17,15 +17,18 @@ stay unapproved, so you have the final say in YNAB.
 
 ## Setup
 
-You need Python 3.11 or newer and an LLM server: Ollama, or anything with an
-OpenAI-compatible API (llama.cpp, vLLM, LM Studio).
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and an
+LLM server: Ollama, or anything with an OpenAI-compatible API (llama.cpp, vLLM,
+LM Studio).
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install amazon-orders   # not needed if you only use --amazon-json
+uv sync
 cp config.example.toml config.toml
 chmod 600 config.toml
 ```
+
+`uv sync` installs the dependencies, and Python 3.14 if you don't have it. The
+script itself works with Python 3.11 or newer.
 
 Then fill in `config.toml`:
 
@@ -45,9 +48,9 @@ Then fill in `config.toml`:
 ## Usage
 
 ```bash
-.venv/bin/python amazon_ynab.py                   # 1. preview
-.venv/bin/python amazon_ynab.py --review          # 2. correct categories
-.venv/bin/python amazon_ynab.py --apply           # 3. write to YNAB
+uv run amazon_ynab.py                   # 1. preview
+uv run amazon_ynab.py --review          # 2. correct categories
+uv run amazon_ynab.py --apply           # 3. write to YNAB
 ```
 
 Corrections are remembered, so step 3 uses what you chose in step 2. You can
@@ -62,6 +65,19 @@ also do both at once with `--review --apply`.
 
 Amazon may ask for a one-time code when you log in. The session is saved, so
 this only happens again once it expires.
+
+If the login fails with a JavaScript challenge, let a browser handle it: run
+`uv run playwright install chromium` and put this in
+`~/.config/amazonorders/config.yml`:
+
+```yaml
+auth_forms_classes:
+  - amazonauth.contrib.browser.playwright.PlaywrightAcicForm
+  - amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm
+  - amazonauth.contrib.browser.playwright.PlaywrightManualWafForm
+```
+
+If a browser window opens with a puzzle, solve it and the script continues.
 
 ## Reading the output
 
@@ -168,10 +184,10 @@ they stay on your machine only if that server runs there.
 ## Tests
 
 ```bash
-python -m unittest
+uv run python -m unittest
 ```
 
-The tests need no extra packages and never contact YNAB, Amazon or an LLM.
+The tests never contact YNAB, Amazon or an LLM.
 
 ## Disclaimer
 
